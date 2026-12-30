@@ -1,12 +1,16 @@
 package com.northfork.ingest.domain;
 
-import jakarta.persistence.*;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
 import java.time.Instant;
 import java.time.LocalDate;
 
 @Entity
-@Table(name = "golden_members",
-       uniqueConstraints = @UniqueConstraint(name = "uq_golden_member", columnNames = {"tenant_id", "member_id"}))
+@Table(name = "golden_members")
 public class GoldenMember {
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY) private Long id;
     @Column(name = "tenant_id", nullable = false, length = 64) private String tenantId;
@@ -37,6 +41,7 @@ public class GoldenMember {
     @Column(name = "suppression_reason", length = 64) private String suppressionReason;
     @Column(name = "snapshot_date") private LocalDate snapshotDate;
     @Column(name = "source_schema_version", nullable = false, length = 16) private String sourceSchemaVersion = "v1";
+    @Column(name = "source_updated_at") private Instant sourceUpdatedAt;
     @Column(name = "created_at", nullable = false) private Instant createdAt;
     @Column(name = "updated_at", nullable = false) private Instant updatedAt;
 
@@ -97,6 +102,8 @@ public class GoldenMember {
     public void setSnapshotDate(LocalDate v) { this.snapshotDate = v; }
     public String getSourceSchemaVersion() { return sourceSchemaVersion; }
     public void setSourceSchemaVersion(String v) { this.sourceSchemaVersion = v; }
+    public Instant getSourceUpdatedAt() { return sourceUpdatedAt; }
+    public void setSourceUpdatedAt(Instant v) { this.sourceUpdatedAt = v; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant v) { this.createdAt = v; }
     public Instant getUpdatedAt() { return updatedAt; }

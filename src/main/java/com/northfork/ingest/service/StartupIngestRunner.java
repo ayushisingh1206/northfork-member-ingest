@@ -20,7 +20,17 @@ public class StartupIngestRunner implements ApplicationRunner {
 
     @Override
     public void run(ApplicationArguments args) {
-        log.info("startup_ingest_trigger key=startup-v1-seed");
-        ingestService.runIngest("v1", null, "startup-v1-seed");
+        if (ingestService.isVersionEnabled("v1")) {
+            log.info("startup_ingest_trigger key=startup-v1-seed");
+            ingestService.runIngest("v1", null, "startup-v1-seed");
+        } else {
+            log.warn("startup_ingest_skipped version=v1 reason=version_disabled");
+        }
+        if (ingestService.isVersionEnabled("v2")) {
+            log.info("startup_ingest_trigger key=startup-v2-overlap");
+            ingestService.runIngest("v2", null, "startup-v2-overlap");
+        } else {
+            log.warn("startup_ingest_skipped version=v2 reason=version_disabled");
+        }
     }
 }

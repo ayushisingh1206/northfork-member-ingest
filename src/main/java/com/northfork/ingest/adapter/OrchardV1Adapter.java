@@ -2,6 +2,7 @@ package com.northfork.ingest.adapter;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.northfork.ingest.service.IngestProperties;
 import java.io.InputStream;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -9,6 +10,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.stereotype.Component;
@@ -17,10 +20,17 @@ import org.springframework.stereotype.Component;
 public class OrchardV1Adapter implements SourceExportAdapter {
 
     private final ObjectMapper objectMapper;
+    private final IngestProperties properties;
     private final PathMatchingResourcePatternResolver resolver = new PathMatchingResourcePatternResolver();
 
     public OrchardV1Adapter(ObjectMapper objectMapper) {
+        this(objectMapper, new IngestProperties());
+    }
+
+    @Autowired
+    public OrchardV1Adapter(ObjectMapper objectMapper, IngestProperties properties) {
         this.objectMapper = objectMapper;
+        this.properties = properties;
     }
 
     @Override
@@ -59,6 +69,7 @@ public class OrchardV1Adapter implements SourceExportAdapter {
 
     private void parseMemberFile(Resource res, List<CanonicalMemberRecord> out, List<RejectedRecord> rejects) {
         String fileName = res.getFilename() != null ? res.getFilename() : "members.json";
+        Instant v1UpdatedAt = properties.v1BaselineInstant();
         try (InputStream is = res.getInputStream()) {
             JsonNode root = objectMapper.readTree(is);
             LocalDate snapshotDate = parseDate(text(root, "snapshot_date"));
@@ -79,8 +90,9 @@ public class OrchardV1Adapter implements SourceExportAdapter {
                     rejects.add(new RejectedRecord(fileName, i, "MEMBER", null, "missing_member_id"));
                     continue;
                 }
+                String normalizedId = memberId.trim().toUpperCase(Locale.ROOT);
                 if (isBlank(firstName) || isBlank(lastName)) {
-                    rejects.add(new RejectedRecord(fileName, i, "MEMBER", memberId, "missing_name"));
+                    rejects.add(new RejectedRecord(fileName, i, "MEMBER", normalizedId, "missing_name"));
                     continue;
                 }
                 if (isBlank(careManager)) {
@@ -95,7 +107,7 @@ public class OrchardV1Adapter implements SourceExportAdapter {
                 if (gapsNode.isArray()) {
                     for (JsonNode g : gapsNode) {
                         if (g.isTextual() && !g.asText().isBlank()) {
-                            gaps.add(g.asText().trim().toUpperCase());
+                            gaps.add(g.asText().trim().toUpperCase(Locale.ROOT));
                         }
                     }
                 }
@@ -110,13 +122,14 @@ public class OrchardV1Adapter implements SourceExportAdapter {
 
                 out.add(new CanonicalMemberRecord(
                         fileName, i, snapshotDate, "v1",
-                        memberId.trim(), firstName.trim(), lastName.trim(),
+                        normalizedId, firstName.trim(), lastName.trim(),
                         text(n, "sex"), birthYear, text(n, "preferred_language"),
                         text(n, "phone"), careManager.trim(), riskLevel.trim(),
                         gaps, parseInstant(text(n, "last_contact_at")),
                         text(n, "last_contact_outcome"),
                         prefPhone, prefSms, doNotContact,
-                        parseDate(text(n, "deceased_date"))
+                        parseDate(text(n, "deceased_date")),
+                        v1UpdatedAt
                 ));
             }
         } catch (Exception ex) {
@@ -147,7 +160,7 @@ public class OrchardV1Adapter implements SourceExportAdapter {
                 String cleanNote = isBlank(note) ? "informational" : note.trim();
                 boolean closesGap = "closes_gap".equalsIgnoreCase(cleanNote);
                 out.add(new CanonicalClaimRecord(
-                        fileName, i, memberId.trim(), code.trim().toUpperCase(),
+                        fileName, i, memberId.trim().toUpperCase(Locale.ROOT), code.trim().toUpperCase(Locale.ROOT),
                         serviceDate, receivedDate, cleanNote, closesGap
                 ));
             }

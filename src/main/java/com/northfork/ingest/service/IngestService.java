@@ -16,10 +16,13 @@ import com.northfork.ingest.repo.IngestRunRepository;
 import com.northfork.ingest.repo.MemberAuditEventRepository;
 import com.northfork.ingest.repo.RecentClaimRepository;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -44,10 +47,17 @@ public class IngestService {
     private final IngestRunRepository runRepo;
     private final IngestRejectRepository rejectRepo;
     private final MemberAuditEventRepository auditRepo;
+    private final IngestProperties properties;
     private final String tenantId;
     private final String defaultDataDir;
 
     public record IngestResult(IngestRun run, boolean replayed) {}
+
+    public static class VersionDisabledException extends RuntimeException {
+        public VersionDisabledException(String message) {
+            super(message);
+        }
+    }
 
     private static final class GapCodeSet {
         final Set<String> codes = new HashSet<>();
@@ -60,6 +70,7 @@ public class IngestService {
             IngestRunRepository runRepo,
             IngestRejectRepository rejectRepo,
             MemberAuditEventRepository auditRepo,
+            IngestProperties properties,
             @Value("${app.tenant-id:northfork-aco}") String tenantId,
             @Value("${app.data-dir:classpath:data}") String defaultDataDir) {
         this.adapters = adapters;
@@ -68,8 +79,24 @@ public class IngestService {
         this.runRepo = runRepo;
         this.rejectRepo = rejectRepo;
         this.auditRepo = auditRepo;
+        this.properties = properties;
         this.tenantId = tenantId;
         this.defaultDataDir = defaultDataDir;
+    }
+
+    public boolean isVersionEnabled(String sourceVersion) {
+        String v = normalizeVersion(sourceVersion);
+        if ("v1".equals(v)) {
+            return properties.isV1IngestEnabled();
+        }
+        if ("v2".equals(v)) {
+            return properties.isV2IngestEnabled();
+        }
+        return true;
+    }
+
+    private String normalizeVersion(String sourceVersion) {
+        return (sourceVersion == null || sourceVersion.isBlank()) ? "v1" : sourceVersion.trim().toLowerCase(Locale.ROOT);
     }
 
     @Transactional
@@ -77,6 +104,13 @@ public class IngestService {
         ingestLock.lock();
         try {
             String cleanKey = (idempotencyKey != null && !idempotencyKey.isBlank()) ? idempotencyKey.trim() : null;
+            String version = normalizeVersion(sourceVersion);
+
+            if (!isVersionEnabled(version)) {
+                log.warn("ingest_rejected_version_disabled tenant={} version={} idempotency_key={}", tenantId, version, cleanKey);
+                throw new VersionDisabledException("Source schema version is disabled by feature flag: " + version);
+            }
+
             if (cleanKey != null) {
                 Optional<IngestRun> existing = runRepo.findByTenantIdAndIdempotencyKey(tenantId, cleanKey);
                 if (existing.isPresent()) {
@@ -85,7 +119,6 @@ public class IngestService {
                 }
             }
 
-            String version = (sourceVersion == null || sourceVersion.isBlank()) ? "v1" : sourceVersion.trim().toLowerCase();
             SourceExportAdapter adapter = adapters.stream()
                     .filter(a -> a.version().equalsIgnoreCase(version))
                     .findFirst()
@@ -125,30 +158,56 @@ public class IngestService {
                 int openCount = MergePolicy.parseGapCsv(openCsv).size();
 
                 MergePolicy.PhoneResult phone = MergePolicy.normalizePhone(rec.phoneRaw());
-                MergePolicy.ComplianceResult compliance = MergePolicy.evaluateCompliance(
-                        rec.deceasedDate(), rec.doNotContact(), rec.prefPhone(), rec.prefSms());
                 int rank = MergePolicy.riskRank(rec.riskLevel());
+                Instant incomingUpdatedAt = resolveIncomingUpdatedAt(rec);
 
                 Optional<GoldenMember> existingOpt = memberRepo.findByTenantIdAndMemberIdForUpdate(tenantId, rec.memberId());
                 if (existingOpt.isEmpty()) {
+                    MergePolicy.ComplianceResult compliance = MergePolicy.evaluateCompliance(
+                            rec.deceasedDate(), rec.doNotContact(), rec.prefPhone(), rec.prefSms());
                     GoldenMember m = new GoldenMember();
                     m.setTenantId(tenantId);
                     m.setMemberId(rec.memberId());
-                    applyFields(m, rec, phone, compliance, rank, sourceCsv, closedCsv, openCsv, openCount, true, startedAt);
+                    applyFullFields(m, rec, incomingUpdatedAt, phone, compliance, rank, sourceCsv, closedCsv, openCsv, openCount,
+                            rec.deceasedDate(), rec.doNotContact(), rec.prefPhone(), rec.prefSms(), true);
                     m.setCreatedAt(startedAt);
                     m.setUpdatedAt(startedAt);
                     memberRepo.save(m);
                     saveAudit(rec.memberId(), "MEMBER_INGESTED",
-                            "run=" + runId + ",contactable=" + compliance.contactable() + ",open_gaps=" + openCount, startedAt);
+                            "run=" + runId + ",version=" + rec.schemaVersion() + ",contactable=" + compliance.contactable() + ",open_gaps=" + openCount,
+                            startedAt);
                     inserted++;
                 } else {
                     GoldenMember m = existingOpt.get();
-                    boolean changed = applyFields(m, rec, phone, compliance, rank, sourceCsv, closedCsv, openCsv, openCount, false, startedAt);
+                    Instant existingUpdatedAt = resolveExistingUpdatedAt(m);
+                    boolean isStale = incomingUpdatedAt != null && existingUpdatedAt != null && incomingUpdatedAt.isBefore(existingUpdatedAt);
+
+                    LocalDate effectiveDeceasedDate = m.getDeceasedDate() != null ? m.getDeceasedDate() : rec.deceasedDate();
+                    boolean effectiveDoNotContact = m.isDoNotContact() || rec.doNotContact();
+
+                    boolean changed;
+                    MergePolicy.ComplianceResult compliance;
+                    if (isStale) {
+                        log.info("ingest_stale_record_skipped tenant={} member_id={} incoming_version={} incoming_updated_at={} existing_version={} existing_updated_at={}",
+                                tenantId, rec.memberId(), rec.schemaVersion(), incomingUpdatedAt, m.getSourceSchemaVersion(), existingUpdatedAt);
+                        compliance = MergePolicy.evaluateCompliance(effectiveDeceasedDate, effectiveDoNotContact, m.isPrefPhone(), m.isPrefSms());
+                        changed = applyStickyAndContactOnly(m, rec, effectiveDeceasedDate, effectiveDoNotContact, compliance);
+                    } else {
+                        boolean effectivePrefPhone = "v2".equalsIgnoreCase(rec.schemaVersion()) && !effectiveDoNotContact
+                                ? (rec.prefPhone() || m.isPrefPhone()) : rec.prefPhone();
+                        boolean effectivePrefSms = "v2".equalsIgnoreCase(rec.schemaVersion()) && !effectiveDoNotContact
+                                ? m.isPrefSms() : rec.prefSms();
+                        compliance = MergePolicy.evaluateCompliance(effectiveDeceasedDate, effectiveDoNotContact, effectivePrefPhone, effectivePrefSms);
+                        changed = applyFullFields(m, rec, incomingUpdatedAt, phone, compliance, rank, sourceCsv, closedCsv, openCsv, openCount,
+                                effectiveDeceasedDate, effectiveDoNotContact, effectivePrefPhone, effectivePrefSms, false);
+                    }
+
                     if (changed) {
                         m.setUpdatedAt(startedAt);
                         memberRepo.save(m);
                         saveAudit(rec.memberId(), "MEMBER_UPDATED",
-                                "run=" + runId + ",contactable=" + compliance.contactable() + ",open_gaps=" + openCount, startedAt);
+                                "run=" + runId + ",version=" + m.getSourceSchemaVersion() + ",contactable=" + compliance.contactable() + ",open_gaps=" + m.getOpenGapsCount(),
+                                startedAt);
                         updated++;
                     } else {
                         unchanged++;
@@ -180,6 +239,122 @@ public class IngestService {
         } finally {
             ingestLock.unlock();
         }
+    }
+
+    private Instant resolveIncomingUpdatedAt(CanonicalMemberRecord rec) {
+        if (rec.sourceUpdatedAt() != null) {
+            return rec.sourceUpdatedAt();
+        }
+        if ("v1".equalsIgnoreCase(rec.schemaVersion())) {
+            return properties.v1BaselineInstant();
+        }
+        if (rec.snapshotDate() != null) {
+            return rec.snapshotDate().atStartOfDay(ZoneOffset.UTC).toInstant();
+        }
+        return null;
+    }
+
+    private Instant resolveExistingUpdatedAt(GoldenMember m) {
+        if (m.getSourceUpdatedAt() != null) {
+            return m.getSourceUpdatedAt();
+        }
+        if ("v1".equalsIgnoreCase(m.getSourceSchemaVersion())) {
+            return properties.v1BaselineInstant();
+        }
+        if (m.getSnapshotDate() != null) {
+            return m.getSnapshotDate().atStartOfDay(ZoneOffset.UTC).toInstant();
+        }
+        return null;
+    }
+
+    private boolean applyStickyAndContactOnly(
+            GoldenMember m,
+            CanonicalMemberRecord rec,
+            LocalDate effectiveDeceasedDate,
+            boolean effectiveDoNotContact,
+            MergePolicy.ComplianceResult compliance) {
+        boolean changed = false;
+        if (m.isDoNotContact() != effectiveDoNotContact) {
+            m.setDoNotContact(effectiveDoNotContact);
+            changed = true;
+        }
+        if (!Objects.equals(m.getDeceasedDate(), effectiveDeceasedDate)) {
+            m.setDeceasedDate(effectiveDeceasedDate);
+            changed = true;
+        }
+        if (m.isContactable() != compliance.contactable()) {
+            m.setContactable(compliance.contactable());
+            changed = true;
+        }
+        if (!Objects.equals(m.getSuppressionReason(), compliance.suppressionReason())) {
+            m.setSuppressionReason(compliance.suppressionReason());
+            changed = true;
+        }
+        if (updateLastContactIfNewer(m, rec)) {
+            changed = true;
+        }
+        return changed;
+    }
+
+    private boolean applyFullFields(
+            GoldenMember m,
+            CanonicalMemberRecord rec,
+            Instant incomingUpdatedAt,
+            MergePolicy.PhoneResult phone,
+            MergePolicy.ComplianceResult compliance,
+            int rank,
+            String sourceCsv,
+            String closedCsv,
+            String openCsv,
+            int openCount,
+            LocalDate effectiveDeceasedDate,
+            boolean effectiveDoNotContact,
+            boolean effectivePrefPhone,
+            boolean effectivePrefSms,
+            boolean isNew) {
+        boolean changed = isNew;
+        if (!Objects.equals(m.getFirstName(), rec.firstName())) { m.setFirstName(rec.firstName()); changed = true; }
+        if (!Objects.equals(m.getLastName(), rec.lastName())) { m.setLastName(rec.lastName()); changed = true; }
+        if (!Objects.equals(m.getSex(), rec.sex())) { m.setSex(rec.sex()); changed = true; }
+        if (!Objects.equals(m.getBirthYear(), rec.birthYear())) { m.setBirthYear(rec.birthYear()); changed = true; }
+        if (!Objects.equals(m.getPreferredLanguage(), rec.preferredLanguage())) { m.setPreferredLanguage(rec.preferredLanguage()); changed = true; }
+        if (!Objects.equals(m.getPhoneRaw(), rec.phoneRaw())) { m.setPhoneRaw(rec.phoneRaw()); changed = true; }
+        if (!Objects.equals(m.getPhoneNormalized(), phone.normalized())) { m.setPhoneNormalized(phone.normalized()); changed = true; }
+        if (m.isPhoneValid() != phone.valid()) { m.setPhoneValid(phone.valid()); changed = true; }
+        if (!Objects.equals(m.getCareManager(), rec.careManager())) { m.setCareManager(rec.careManager()); changed = true; }
+        if (!Objects.equals(m.getRiskLevel(), rec.riskLevel())) { m.setRiskLevel(rec.riskLevel()); changed = true; }
+        if (m.getRiskRank() != rank) { m.setRiskRank(rank); changed = true; }
+        if (!Objects.equals(m.getSourceOpenGaps(), sourceCsv)) { m.setSourceOpenGaps(sourceCsv); changed = true; }
+        if (!Objects.equals(m.getClosedGaps(), closedCsv)) { m.setClosedGaps(closedCsv); changed = true; }
+        if (!Objects.equals(m.getOpenGaps(), openCsv)) { m.setOpenGaps(openCsv); changed = true; }
+        if (m.getOpenGapsCount() != openCount) { m.setOpenGapsCount(openCount); changed = true; }
+        if (m.isPrefPhone() != effectivePrefPhone) { m.setPrefPhone(effectivePrefPhone); changed = true; }
+        if (m.isPrefSms() != effectivePrefSms) { m.setPrefSms(effectivePrefSms); changed = true; }
+        if (m.isDoNotContact() != effectiveDoNotContact) { m.setDoNotContact(effectiveDoNotContact); changed = true; }
+        if (!Objects.equals(m.getDeceasedDate(), effectiveDeceasedDate)) { m.setDeceasedDate(effectiveDeceasedDate); changed = true; }
+        if (m.isContactable() != compliance.contactable()) { m.setContactable(compliance.contactable()); changed = true; }
+        if (!Objects.equals(m.getSuppressionReason(), compliance.suppressionReason())) { m.setSuppressionReason(compliance.suppressionReason()); changed = true; }
+        if (!Objects.equals(m.getSnapshotDate(), rec.snapshotDate())) { m.setSnapshotDate(rec.snapshotDate()); changed = true; }
+        if (!Objects.equals(m.getSourceSchemaVersion(), rec.schemaVersion())) { m.setSourceSchemaVersion(rec.schemaVersion()); changed = true; }
+        if (!Objects.equals(m.getSourceUpdatedAt(), incomingUpdatedAt)) { m.setSourceUpdatedAt(incomingUpdatedAt); changed = true; }
+
+        if (updateLastContactIfNewer(m, rec)) {
+            changed = true;
+        }
+        return changed;
+    }
+
+    private boolean updateLastContactIfNewer(GoldenMember m, CanonicalMemberRecord rec) {
+        if (rec.lastContactAt() == null) {
+            return false;
+        }
+        if (m.getLastContactAt() == null || rec.lastContactAt().isAfter(m.getLastContactAt())) {
+            m.setLastContactAt(rec.lastContactAt());
+            m.setLastContactOutcome(rec.lastContactOutcome());
+            m.setLastContactSource("EXPORT");
+            return true;
+        }
+        return false;
     }
 
     private int saveRejects(String runId, List<RejectedRecord> rejects, Instant now) {
@@ -222,63 +397,9 @@ public class IngestService {
         Map<String, GapCodeSet> map = new HashMap<>();
         for (RecentClaim rc : claimRepo.findByTenantIdAndClosesGapTrue(tenantId)) {
             GapCodeSet set = map.computeIfAbsent(rc.getMemberId(), k -> new GapCodeSet());
-            set.codes.add(rc.getCode().toUpperCase());
+            set.codes.add(rc.getCode().toUpperCase(Locale.ROOT));
         }
         return map;
-    }
-
-    private boolean applyFields(
-            GoldenMember m,
-            CanonicalMemberRecord rec,
-            MergePolicy.PhoneResult phone,
-            MergePolicy.ComplianceResult compliance,
-            int rank,
-            String sourceCsv,
-            String closedCsv,
-            String openCsv,
-            int openCount,
-            boolean isNew,
-            Instant now) {
-        boolean changed = isNew;
-        if (!Objects.equals(m.getFirstName(), rec.firstName())) { m.setFirstName(rec.firstName()); changed = true; }
-        if (!Objects.equals(m.getLastName(), rec.lastName())) { m.setLastName(rec.lastName()); changed = true; }
-        if (!Objects.equals(m.getSex(), rec.sex())) { m.setSex(rec.sex()); changed = true; }
-        if (!Objects.equals(m.getBirthYear(), rec.birthYear())) { m.setBirthYear(rec.birthYear()); changed = true; }
-        if (!Objects.equals(m.getPreferredLanguage(), rec.preferredLanguage())) { m.setPreferredLanguage(rec.preferredLanguage()); changed = true; }
-        if (!Objects.equals(m.getPhoneRaw(), rec.phoneRaw())) { m.setPhoneRaw(rec.phoneRaw()); changed = true; }
-        if (!Objects.equals(m.getPhoneNormalized(), phone.normalized())) { m.setPhoneNormalized(phone.normalized()); changed = true; }
-        if (m.isPhoneValid() != phone.valid()) { m.setPhoneValid(phone.valid()); changed = true; }
-        if (!Objects.equals(m.getCareManager(), rec.careManager())) { m.setCareManager(rec.careManager()); changed = true; }
-        if (!Objects.equals(m.getRiskLevel(), rec.riskLevel())) { m.setRiskLevel(rec.riskLevel()); changed = true; }
-        if (m.getRiskRank() != rank) { m.setRiskRank(rank); changed = true; }
-        if (!Objects.equals(m.getSourceOpenGaps(), sourceCsv)) { m.setSourceOpenGaps(sourceCsv); changed = true; }
-        if (!Objects.equals(m.getClosedGaps(), closedCsv)) { m.setClosedGaps(closedCsv); changed = true; }
-        if (!Objects.equals(m.getOpenGaps(), openCsv)) { m.setOpenGaps(openCsv); changed = true; }
-        if (m.getOpenGapsCount() != openCount) { m.setOpenGapsCount(openCount); changed = true; }
-        if (m.isPrefPhone() != rec.prefPhone()) { m.setPrefPhone(rec.prefPhone()); changed = true; }
-        if (m.isPrefSms() != rec.prefSms()) { m.setPrefSms(rec.prefSms()); changed = true; }
-        if (m.isDoNotContact() != rec.doNotContact()) { m.setDoNotContact(rec.doNotContact()); changed = true; }
-        if (!Objects.equals(m.getDeceasedDate(), rec.deceasedDate())) { m.setDeceasedDate(rec.deceasedDate()); changed = true; }
-        if (m.isContactable() != compliance.contactable()) { m.setContactable(compliance.contactable()); changed = true; }
-        if (!Objects.equals(m.getSuppressionReason(), compliance.suppressionReason())) { m.setSuppressionReason(compliance.suppressionReason()); changed = true; }
-        if (!Objects.equals(m.getSnapshotDate(), rec.snapshotDate())) { m.setSnapshotDate(rec.snapshotDate()); changed = true; }
-        if (!Objects.equals(m.getSourceSchemaVersion(), rec.schemaVersion())) { m.setSourceSchemaVersion(rec.schemaVersion()); changed = true; }
-
-        boolean shouldUpdateContact = false;
-        if (rec.lastContactAt() != null) {
-            if (m.getLastContactAt() == null) {
-                shouldUpdateContact = true;
-            } else if (rec.lastContactAt().isAfter(m.getLastContactAt())) {
-                shouldUpdateContact = true;
-            }
-        }
-        if (shouldUpdateContact) {
-            m.setLastContactAt(rec.lastContactAt());
-            m.setLastContactOutcome(rec.lastContactOutcome());
-            m.setLastContactSource("EXPORT");
-            changed = true;
-        }
-        return changed;
     }
 
     private void saveAudit(String memberId, String eventType, String details, Instant now) {

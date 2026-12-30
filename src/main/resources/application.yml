@@ -41,3 +41,11 @@ app:
   api-key: ${APP_API_KEY:}
   auto-ingest-on-startup: ${APP_AUTO_INGEST_ON_STARTUP:true}
   data-dir: ${APP_DATA_DIR:classpath:data}
+  v1-ingest-enabled: ${APP_V1_INGEST_ENABLED:true}
+  v2-ingest-enabled: ${APP_V2_INGEST_ENABLED:true}
+  v1-baseline-updated-at: ${APP_V1_BASELINE_UPDATED_AT:2026-12-20T00:00:00Z}
+  v2-risk-tier-map:
+    tier_4: "Very High"
+    tier_3: "High"
+    tier_2: "Moderate"
+    tier_1: "Low"

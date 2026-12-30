@@ -109,11 +109,19 @@ public class MemberApiController {
             @RequestParam(defaultValue = "v1") String version,
             @RequestParam(required = false) String dataDir,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
-        IngestService.IngestResult res = ingestService.runIngest(version, dataDir, idempotencyKey);
-        return ResponseEntity.ok(Map.of(
-                "replayed", res.replayed(),
-                "run", res.run()
-        ));
+        try {
+            IngestService.IngestResult res = ingestService.runIngest(version, dataDir, idempotencyKey);
+            return ResponseEntity.ok(Map.of(
+                    "replayed", res.replayed(),
+                    "run", res.run()
+            ));
+        } catch (IngestService.VersionDisabledException ex) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                    "error", "VERSION_DISABLED",
+                    "version", version,
+                    "message", ex.getMessage()
+            ));
+        }
     }
 
     @GetMapping("/ingest/runs")
