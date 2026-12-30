@@ -1,0 +1,43 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: northfork-member-ingest
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/northfork}
+    username: ${SPRING_DATASOURCE_USERNAME:postgres}
+    password: ${SPRING_DATASOURCE_PASSWORD:postgres}
+    hikari:
+      maximum-pool-size: 5
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+
+logging:
+  structured:
+    format:
+      console: logstash
+  level:
+    root: INFO
+    com.northfork.ingest: INFO
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+app:
+  tenant-id: ${APP_TENANT_ID:northfork-aco}
+  api-key: ${APP_API_KEY:}
+  auto-ingest-on-startup: ${APP_AUTO_INGEST_ON_STARTUP:true}
+  data-dir: ${APP_DATA_DIR:classpath:data}
